@@ -1,0 +1,290 @@
+description = """
+24/7 autonomous coding loop orchestrated by the Mayor.
+
+This formula runs continuously on the Mayor, picking up issues from the
+backlog and dispatching them through a Claude Code → Codex review pipeline.
+
+## Architecture
+
+```
+                    ┌─────────────────────────────┐
+                    │         THE MAYOR            │
+                    │   (Continuous orchestrator)   │
+                    │                               │
+                    │  1. Pick issue from backlog    │
+                    │  2. Create convoy              │
+                    │  3. Sling to Claude polecat    │
+                    │  4. Monitor progress           │
+                    │  5. Sling review to Codex      │
+                    │  6. Handle feedback loop        │
+                    │  7. Verify merge                │
+                    │  8. Loop back to 1              │
+                    └──────┬───────────┬────────────┘
+                           │           │
+                    ┌──────▼──┐   ┌────▼─────┐
+                    │ Claude   │   │  Codex   │
+                    │ Polecats │   │ Polecats │
+                    │ (impl)   │   │ (review) │
+                    └──────────┘   └──────────┘
+```
+
+## How It Runs 24/7
+
+The Mayor runs in a tmux session (`gt mayor attach`). This formula keeps it
+in a continuous loop:
+
+1. Check for ready issues (`bd ready`)
+2. If issues exist → dispatch through the pipeline
+3. If no issues → sleep and check again
+4. Handle stuck agents, escalations, and failures
+5. Never exit — loop forever
+
+## Scaling
+
+The Mayor can run multiple Claude+Codex pairs in parallel:
+- `--max-concurrent 5` means 5 Claude polecats working simultaneously
+- Each gets its own Codex reviewer when ready
+- Convoy tracking keeps everything organized
+
+## Monitoring
+
+```bash
+gt feed              # Real-time TUI dashboard
+gt feed --problems   # See stuck agents
+gt convoy list       # Track all work batches
+gt dashboard         # Web dashboard
+```
+
+## Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| rig | yes | Which rig to process issues for |
+| max_concurrent | no | Max parallel Claude polecats (default: 3) |
+| poll_interval | no | Seconds between backlog checks (default: 60) |
+| review_agent | no | Agent preset for reviews (default: codex) |
+| impl_agent | no | Agent preset for implementation (default: claude) |
+"""
+formula = "mol-autonomous-loop"
+type = "workflow"
+version = 1
+
+# =============================================================================
+# STEP 1: Initialize the autonomous loop
+# =============================================================================
+
+[[steps]]
+id = "initialize"
+title = "Mayor: Initialize autonomous orchestration loop"
+description = """
+Set up the Mayor for continuous autonomous operation.
+
+**1. Prime context:**
+```bash
+gt prime
+bd prime
+```
+
+**2. Verify workspace health:**
+```bash
+gt doctor                     # System health check
+gt agents                     # List all agents
+gt convoy list                # Check existing convoys
+```
+
+**3. Check rig configuration:**
+```bash
+gt rig list                   # Verify target rig exists
+```
+
+**4. Verify both runtimes are available:**
+```bash
+gt config agent list          # Should show both claude and codex
+which claude                  # Claude Code CLI available
+which codex                   # Codex CLI available
+```
+
+**5. Log initialization:**
+```bash
+bd update {{issue}} --notes "Autonomous loop initialized.
+Rig: {{rig}}
+Max concurrent: {{max_concurrent}}
+Implementation agent: {{impl_agent}}
+Review agent: {{review_agent}}
+Poll interval: {{poll_interval}}s"
+```
+
+**Exit criteria:** Workspace healthy, both runtimes verified, ready to loop."""
+
+# =============================================================================
+# STEP 2: Main dispatch loop
+# =============================================================================
+
+[[steps]]
+id = "dispatch-loop"
+title = "Mayor: Continuous issue dispatch loop"
+needs = ["initialize"]
+description = """
+This is the main loop. Run continuously, dispatching issues through the pipeline.
+
+**THE LOOP:**
+
+```
+while true:
+  1. Check for ready issues
+  2. For each ready issue (up to max_concurrent):
+     a. Create convoy
+     b. Sling to Claude polecat with mol-claude-codex-loop formula
+  3. Check convoy status (monitor active work)
+  4. Handle completions and failures
+  5. Sleep poll_interval seconds
+  6. Repeat
+```
+
+**1. Check for ready issues:**
+```bash
+bd ready                      # Shows unblocked issues
+bd list --state=open          # All open issues
+```
+
+**2. Check current load:**
+```bash
+gt agents                     # How many polecats are active?
+gt convoy list                # How many convoys in flight?
+```
+
+Only dispatch if active polecats < {{max_concurrent}}.
+
+**3. For each ready issue, dispatch the pipeline:**
+```bash
+# Create convoy for tracking
+gt convoy create "Work: <issue-title>" <issue-id> --notify mayor/
+
+# Sling to Claude polecat with the review loop formula
+gt sling <issue-id> {{rig}} --agent {{impl_agent}} \
+  --formula mol-claude-codex-loop \
+  --var review_focus="correctness, security, code quality" \
+  --var max_review_rounds=3
+```
+
+**4. Monitor active convoys:**
+```bash
+gt convoy list                # Check status of all convoys
+```
+
+For each convoy:
+- **OPEN**: Work in progress, check agent health
+- **LANDED**: All issues closed, work merged — log success
+- **STUCK**: Agent may need help — check `gt feed --problems`
+
+**5. Handle stuck agents:**
+```bash
+gt feed --problems --plain    # Check for problems
+```
+
+If an agent is stalled:
+```bash
+gt nudge {{rig}}/<polecat> "Are you stuck? Check your current step and proceed."
+```
+
+If an agent is a zombie (dead session):
+```bash
+gt sling <issue-id> {{rig}} --agent {{impl_agent}} --force
+# Re-dispatches work to a new polecat
+```
+
+**6. Handle escalations (check Mayor inbox):**
+```bash
+gt mail inbox
+```
+
+Process any:
+- `HELP` messages from stuck polecats
+- `RECOVERY_NEEDED` from Witness
+- `REVIEW_LOOP_EXCEEDED` from review cycles
+
+For HELP: analyze the blocker, either nudge guidance or reassign.
+For RECOVERY: coordinate manual recovery of dirty git state.
+For REVIEW_LOOP_EXCEEDED: review the feedback yourself, make a decision.
+
+**7. Log progress periodically:**
+```bash
+bd update {{issue}} --notes "Loop status at $(date):
+Active convoys: <count>
+Completed today: <count>
+Issues remaining: <count>
+Stuck agents: <count>"
+```
+
+**8. Sleep and repeat:**
+Wait {{poll_interval}} seconds, then go back to step 1.
+
+**NEVER EXIT this loop unless:**
+- Human sends a STOP message
+- Critical system failure
+- `gt mail inbox` contains a SHUTDOWN message
+
+**Exit criteria:** This step only exits on explicit shutdown signal."""
+
+# =============================================================================
+# STEP 3: Graceful shutdown
+# =============================================================================
+
+[[steps]]
+id = "shutdown"
+title = "Mayor: Graceful shutdown"
+needs = ["dispatch-loop"]
+description = """
+Clean shutdown of the autonomous loop.
+
+**1. Stop dispatching new work.**
+
+**2. Wait for in-flight convoys to complete:**
+```bash
+gt convoy list                # Check remaining active convoys
+```
+
+**3. Log final status:**
+```bash
+bd update {{issue}} --notes "Autonomous loop shutting down.
+Final status:
+- Completed convoys: <count>
+- In-flight convoys: <count>
+- Remaining issues: <count>"
+```
+
+**4. Detach:**
+```bash
+gt mayor detach
+```
+
+**Exit criteria:** All in-flight work either completed or handed off."""
+
+[vars]
+[vars.issue]
+description = "Tracking bead for this autonomous loop session"
+required = true
+
+[vars.rig]
+description = "Which rig to process issues for"
+required = true
+
+[vars.max_concurrent]
+description = "Maximum parallel Claude polecats (default: 3)"
+required = false
+default = "3"
+
+[vars.poll_interval]
+description = "Seconds between backlog checks (default: 60)"
+required = false
+default = "60"
+
+[vars.review_agent]
+description = "Agent preset for code reviews (default: codex)"
+required = false
+default = "codex"
+
+[vars.impl_agent]
+description = "Agent preset for implementation (default: claude)"
+required = false
+default = "claude"

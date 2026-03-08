@@ -1,0 +1,387 @@
+description = """
+Autonomous Claude Code + Codex review loop for 24/7 coding.
+
+Claude Code writes implementation plans and code. Codex reviews and requests
+changes. The loop continues until Codex approves, then work is submitted.
+
+## Architecture
+
+```
+[Mayor]  Orchestrates the pipeline, assigns work
+   │
+   ├── [Claude Code Polecat]  Plans, implements, iterates on feedback
+   │       ↕ (mail protocol)
+   └── [Codex Polecat]        Reviews plan + code, requests changes or approves
+```
+
+## Communication Flow
+
+```
+Mayor creates convoy with issue
+  ↓
+Mayor slings issue to Claude polecat (--agent claude)
+  ↓
+Claude polecat: load context → plan → implement → mail REVIEW_REQUEST
+  ↓
+Mayor slings review-bead to Codex polecat (--agent codex)
+  ↓
+Codex polecat: review code → mail APPROVED or CHANGES_REQUESTED
+  ↓
+If CHANGES_REQUESTED → Claude polecat reads feedback, iterates
+If APPROVED → Claude polecat runs gt done → Refinery merges
+```
+
+## Running 24/7
+
+The Mayor monitors convoys via `gt convoy list`. When issues arrive (from
+beads, human input, or automated sources), the Mayor:
+1. Creates a convoy
+2. Dispatches to Claude polecat
+3. Monitors the review loop
+4. Handles escalations
+
+Use `gt feed` or the web dashboard (`gt dashboard`) to monitor activity.
+
+## Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| issue | yes | The issue bead ID to work on |
+| max_review_rounds | no | Max review iterations before escalation (default: 3) |
+| base_branch | no | Branch to target (default: main) |
+| review_focus | no | What Codex should focus on (security, correctness, etc.) |
+"""
+formula = "mol-claude-codex-loop"
+type = "workflow"
+version = 1
+
+# =============================================================================
+# STEP 1: Claude Code loads context and creates a plan
+# =============================================================================
+
+[[steps]]
+id = "claude-plan"
+title = "Claude Code: Load context and create implementation plan"
+description = """
+This step runs on a Claude Code polecat.
+
+**1. Prime your environment:**
+```bash
+gt prime
+bd prime
+```
+
+**2. Read the assigned issue:**
+```bash
+gt hook                       # See your hook and assigned issue
+bd show {{issue}}             # Full issue details
+```
+
+**3. Analyze the codebase:**
+- Explore relevant files
+- Understand the architecture
+- Identify what needs to change
+
+**4. Write an implementation plan:**
+Persist the plan to the bead so it survives session death:
+```bash
+bd update {{issue}} --design "
+## Implementation Plan
+
+### Problem
+<what we're solving>
+
+### Approach
+<high-level approach>
+
+### Files to Modify
+- <file1>: <what changes>
+- <file2>: <what changes>
+
+### Steps
+1. <step 1>
+2. <step 2>
+...
+
+### Risks
+- <risk 1>
+- <risk 2>
+
+### Testing Strategy
+- <how to verify>
+"
+```
+
+**5. Notify that plan is ready for review:**
+```bash
+gt mail send {{rig}}/witness -s "PLAN_READY: {{issue}}" -m "
+Implementation plan written for {{issue}}.
+Plan is stored on the bead design field.
+Ready for Codex review."
+```
+
+**Exit criteria:** Plan persisted to bead. Witness notified."""
+
+# =============================================================================
+# STEP 2: Claude Code implements the solution
+# =============================================================================
+
+[[steps]]
+id = "claude-implement"
+title = "Claude Code: Implement the solution"
+needs = ["claude-plan"]
+description = """
+Do the actual implementation based on your plan.
+
+**1. Set up branch:**
+```bash
+git fetch origin
+git checkout -b polecat/<name> origin/{{base_branch}}
+```
+
+**2. Implement the solution:**
+- Follow the plan you wrote in the previous step
+- Make atomic, focused commits
+- Commit frequently:
+```bash
+git add <files>
+git commit -m "feat: <description> ({{issue}})"
+```
+
+**3. Self-review your changes:**
+```bash
+git diff origin/{{base_branch}}...HEAD     # Full diff
+git log --oneline origin/{{base_branch}}..HEAD  # All commits
+```
+
+Check for: bugs, security issues, style problems, missing error handling.
+
+**4. Build check:**
+If build_command is set:
+```bash
+{{build_command}}
+```
+
+If test_command is set (targeted tests only):
+```bash
+{{test_command}}
+```
+
+**5. Push your branch:**
+```bash
+git push -u origin polecat/<name>
+```
+
+**6. Persist implementation notes:**
+```bash
+bd update {{issue}} --notes "Implementation complete.
+Branch: polecat/<name>
+Commits: <count>
+Key changes: <summary>"
+```
+
+**Exit criteria:** Code implemented, tests pass, branch pushed."""
+
+# =============================================================================
+# STEP 3: Request Codex review
+# =============================================================================
+
+[[steps]]
+id = "request-codex-review"
+title = "Signal review request for Codex"
+needs = ["claude-implement"]
+description = """
+Signal that code is ready for Codex review.
+
+**1. Create a review bead:**
+```bash
+bd create --type=task \
+  --title="Review: {{issue}}" \
+  --description="Code review needed for {{issue}}.
+Branch: polecat/<name>
+Review focus: {{review_focus}}
+
+Instructions for reviewer:
+1. Check out the branch
+2. Review the diff against {{base_branch}}
+3. Check implementation against the plan (stored on {{issue}} design field)
+4. Mail back APPROVED or CHANGES_REQUESTED with details"
+```
+
+Note the created bead ID — this is the review-bead.
+
+**2. Mail Witness to dispatch the review:**
+```bash
+gt mail send {{rig}}/witness -s "REVIEW_REQUEST: {{issue}}" -m "
+Implementation complete for {{issue}}.
+Review bead: <review-bead-id>
+Branch: polecat/<name>
+Please sling the review bead to a Codex polecat.
+
+gt sling <review-bead-id> {{rig}} --agent codex"
+```
+
+**3. Wait for review response:**
+Monitor your inbox for the review result:
+```bash
+gt mail inbox
+```
+
+You're waiting for either:
+- `APPROVED: {{issue}}` — proceed to submit
+- `CHANGES_REQUESTED: {{issue}}` — read feedback, iterate
+
+**Exit criteria:** Review bead created, review dispatched via Witness."""
+
+# =============================================================================
+# STEP 4: Handle review feedback (iteration loop)
+# =============================================================================
+
+[[steps]]
+id = "handle-review-feedback"
+title = "Process Codex review feedback and iterate"
+needs = ["request-codex-review"]
+description = """
+Read the Codex review and either iterate or proceed.
+
+**1. Check your inbox:**
+```bash
+gt mail inbox
+```
+
+Read the review response carefully.
+
+**2. If APPROVED:**
+Skip to the next step (submit-and-exit). No changes needed.
+
+**3. If CHANGES_REQUESTED:**
+
+Read the specific feedback. The review mail body contains:
+- What needs to change
+- Why it needs to change
+- Severity (must-fix vs nice-to-have)
+
+**4. Implement the requested changes:**
+```bash
+# Make the fixes
+git add <files>
+git commit -m "fix: address review feedback ({{issue}})"
+```
+
+**5. Push updated branch:**
+```bash
+git push origin polecat/<name>
+```
+
+**6. Track review rounds:**
+This is round N of {{max_review_rounds}}. If you've exceeded the max:
+```bash
+gt mail send {{rig}}/witness -s "HELP: Review loop exceeded max rounds" -m "
+Issue: {{issue}}
+Rounds completed: N/{{max_review_rounds}}
+Still unresolved: <list of remaining feedback items>
+Need human intervention."
+```
+
+**7. Request re-review (if within max rounds):**
+```bash
+gt mail send {{rig}}/witness -s "RE_REVIEW_REQUEST: {{issue}}" -m "
+Addressed feedback for {{issue}}.
+Branch: polecat/<name>
+Changes: <summary of what was fixed>
+Please re-sling review to Codex polecat."
+```
+
+**8. Wait for next review:**
+```bash
+gt mail inbox
+```
+
+Repeat steps 2-7 until APPROVED or max rounds exceeded.
+
+**Exit criteria:** Review APPROVED or escalated to human."""
+
+# =============================================================================
+# STEP 5: Submit and self-clean
+# =============================================================================
+
+[[steps]]
+id = "submit-and-exit"
+title = "Submit approved work and self-clean"
+needs = ["handle-review-feedback"]
+description = """
+Work has been approved by Codex. Submit and exit.
+
+**1. Final rebase:**
+```bash
+git fetch origin {{base_branch}}
+git rebase origin/{{base_branch}}
+```
+
+If conflicts: resolve them, rebuild, re-test.
+
+**2. Run full gate suite (pre-verification):**
+If build_command is set:
+```bash
+{{build_command}}
+```
+If test_command is set:
+```bash
+{{test_command}}
+```
+If lint_command is set:
+```bash
+{{lint_command}}
+```
+
+**3. Submit:**
+```bash
+gt done --pre-verified
+```
+
+This pushes your branch, creates an MR in the merge queue, nukes your sandbox,
+and exits your session. The Refinery handles the rest.
+
+You are GONE. Done means gone.
+
+**Exit criteria:** Work submitted to merge queue. Session exited."""
+
+[vars]
+[vars.issue]
+description = "The issue bead ID to work on"
+required = true
+
+[vars.max_review_rounds]
+description = "Maximum review iterations before escalating to human (default: 3)"
+required = false
+default = "3"
+
+[vars.base_branch]
+description = "Target branch (default: main)"
+required = false
+default = "main"
+
+[vars.review_focus]
+description = "What the Codex reviewer should focus on (security, correctness, performance, etc.)"
+required = false
+default = "correctness, security, code quality"
+
+[vars.build_command]
+description = "Build command. Empty = skip."
+default = ""
+
+[vars.test_command]
+description = "Test command. Empty = skip."
+default = ""
+
+[vars.lint_command]
+description = "Lint command. Empty = skip."
+default = ""
+
+[vars.rig]
+description = "The rig this work is for"
+required = true
+
+[vars.setup_command]
+description = "Setup/install command. Empty = skip."
+default = ""
